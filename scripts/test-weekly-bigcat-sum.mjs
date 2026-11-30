@@ -62,7 +62,22 @@ t('정확히 100만원은 개별 표시', edge.items.some(([k]) => k === '매출
 
 /* ── ② 실데이터 — 2026년 전 주차 ─────────────────────────────── */
 const PK = 'sb_publishable_tHnMnc-2W0dTu3ACNUSlGw_7jxxK-75';
-const SECRET = fs.readFileSync('C:/Users/RAWGA/AppData/Local/rawga/bank-sync.secret', 'utf8').trim();
+/* ── 시크릿이 안 보이면 라이브 구간만 건너뛴다 (2026-11-30) ───────────────
+   셸에 따라 %LOCALAPPDATA% 아래가 통째로 안 보인다 — 같은 계정·같은 경로인데
+   PowerShell 에서는 폴더까지 Test-Path False 가 나오고 Git Bash 에서는 보였다.
+   여기서 죽으면 pre-commit 이 환경 문제로 커밋을 막는다. 그건 훅이 node 없을 때
+   일부러 피한 상황(--no-verify 가 습관이 됨)과 같으므로, 같은 원칙으로 건너뛴다.
+   ⚠ 조용히 넘기지는 않는다 — '⏭ SKIP:' 을 찍어 러너가 ✅ 가 아니라 ⏭ 로 세게 한다. */
+const SECRET_PATH = 'C:/Users/RAWGA/AppData/Local/rawga/bank-sync.secret';
+let SECRET;
+try {
+  SECRET = fs.readFileSync(SECRET_PATH, 'utf8').trim();
+} catch (e) {
+  console.log('⏭ SKIP: 실데이터(2026년 전 주차) 대조를 건너뜁니다 — 시크릿을 못 읽음 (' + e.code + ')');
+  console.log('        ' + SECRET_PATH);
+  console.log('        오프라인 케이스 결과는 위에 그대로 있다. 시크릿이 보이는 셸에서 돌리면 전 주차까지 본다.');
+  process.exit(fail ? 1 : 0);
+}
 const EP = 'https://invcrngnxzvmkgzxixvh.supabase.co/functions/v1/cf-clobe-ingest';
 const call = async (b) => {
   for (let i = 1; i <= 4; i++) {

@@ -49,11 +49,14 @@ const run = (file) => new Promise((resolve) => {
       /* 시간초과는 종료코드가 아니라 err.killed 로 온다 — 그냥 '실패' 로 뭉개면
          "왜 깨졌지" 를 다시 파야 한다. */
       timedOut: !!(err && err.killed),
+      /* 테스트가 '⏭ SKIP:' 을 찍고 0 으로 끝나면 '통과' 가 아니라 '건너뜀' 이다.
+         ✅ 로 뭉개면 화면이 사실과 다른 상태를 말하게 된다(라이브 대조를 안 했는데 초록). */
+      skipped: /^⏭ SKIP:/m.test((stdout || '') + (stderr || '')),
       out: ((stdout || '') + (stderr || '')).trimEnd(),
     }));
 });
 
-const line = (r) => `  ${r.ok ? '✅' : '❌'} ${r.file.padEnd(34)} ${String(r.ms).padStart(5)}ms`
+const line = (r) => `  ${r.ok ? (r.skipped ? '⏭' : '✅') : '❌'} ${r.file.padEnd(34)} ${String(r.ms).padStart(5)}ms`
   + (r.timedOut ? '  ⏱ 시간초과' : '');
 
 console.log(`\n검증 ${files.length}건${SERIAL ? ' (순차)' : ' (4개씩 병렬)'}\n`);
@@ -72,7 +75,8 @@ if (SERIAL) {
   results.forEach(r => console.log(line(r)));
 }
 
-const failed = results.filter(r => !r.ok);
+const failed  = results.filter(r => !r.ok);
+const skipped = results.filter(r => r.ok && r.skipped);
 if (failed.length) {
   /* 실패한 것의 출력을 여기서 보여 준다 — 따로 다시 돌리게 하면 그 한 번을 안 하게 된다. */
   for (const r of failed) {
@@ -82,7 +86,17 @@ if (failed.length) {
   }
 }
 
+/* 건너뛴 게 있으면 왜 건너뛰었는지 한 줄씩 — 안 적으면 ⏭ 가 그냥 초록처럼 읽힌다 */
+if (skipped.length) {
+  console.log('');
+  for (const r of skipped) {
+    const why = (r.out.split(String.fromCharCode(10)).find(l => l.startsWith('⏭ SKIP:')) || '')
+      .replace('⏭ SKIP: ', '');
+    console.log('  ⏭ ' + r.file + (why ? ' — ' + why : ''));
+  }
+}
+
 const total = results.reduce((a, r) => a + r.ms, 0);
-console.log(`\n${failed.length ? '❌' : '✅'} 통과 ${results.length - failed.length} · 실패 ${failed.length}`
+console.log(`\n${failed.length ? '❌' : '✅'} 통과 ${results.length - failed.length - skipped.length} · 건너뜀 ${skipped.length} · 실패 ${failed.length}`
   + `  (합계 ${(total / 1000).toFixed(1)}초)\n`);
 process.exitCode = failed.length ? 1 : 0;
