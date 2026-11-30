@@ -153,7 +153,14 @@ var TAB_CONFIG = {
      ※ 운영 메모: 실제로 회수되면 **탭 합계 행의 '회수금액'** 을 갱신해야 반영된다.
        이 탭에서 '걷힌 돈'이 적힌 칸은 거기뿐이고, 개별 행 회수금액은 전부 예정액이다. */
   '세진식품':       { expected: '회수예상금액',       collected: '회수금액',     remaining: '',       start: '송금날짜', due: '회수일정', collect: '', collectionScheduleTab: true },
-  '기타대여금':      { expected: '예상회수액',         collected: '회수액',       remaining: '',       start: '날짜',     due: '',         collect: '' },
+  /* ⚠ 2026-11-30: 헤더가 설정과 통째로 달랐다 — 시트 실측은
+       '날짜 / 금액 / 통장메모 / 상환예정일 / 상환일 / 상환금액' 이고, 설정은 '예상회수액 / 회수액'
+       을 보고 있었다. expected 는 **헤더 행 자체를 찾는 기준**이라 이 탭이 0건이 됐다
+       (전체현황 450,000,000 ↔ 파싱 0 으로 드러남).
+       대여원금(금액)=예상회수액, 상환금액=회수액이다 — 탭 2행 합계(C2 450,000,000 · G2 0)와
+       전체현황(예상 450,000,000 · 미회수 450,000,000)이 둘 다 이 해석과 일치한다.
+       due(상환예정일)·collect(상환일) 도 열이 있으므로 같이 붙인다. */
+  '기타대여금':      { expected: '금액',               collected: '상환금액',     remaining: '',       start: '날짜',     due: '상환예정일', collect: '상환일' },
 };
 
 var FIELDS = ['expected', 'collected', 'remaining', 'start', 'due', 'collect'];
