@@ -209,6 +209,30 @@ if (nameMismatch.length) {
   console.error('   맞으면 무시해도 되고, 틀리면 card-alias-map.json 을 고친 뒤 다시 적재하세요.');
 }
 
+/* ── 카드사 수집 끊김 의심 (2026-12-03) ─────────────────────
+   클로브가 어떤 카드사의 승인 수집을 통째로 놓으면 **오류 없이 그 카드사만 0건**이 된다
+   (수집 대상 목록에서 빠질 뿐 FAILED 가 안 뜬다). 아래 대조(card-ingest-verify)도 클로브 대비라
+   양쪽 0 이면 '통과' 다. 실화: 신한 승인이 2026-09-25 부터 끊겼고 10월분 결제가 2.76억이었는데
+   두 달 넘게 매일 '대조 통과' 가 찍혔다.
+   → 별칭 맵에 카드가 있는 카드사가 이번 창(10일 이상)에 승인 0건이면 경고한다. 적재는 막지 않는다
+     (나머지 카드사는 정상이다). 신한은 법인카드 10장이라 14일 동안 0건일 수 없다.
+   ⚠ 국민은 카드번호가 전부 마스킹(************0814)돼 BIN 으로 못 가려 이 점검에서 빠진다. */
+const ISSUER_BINS = { 신한: ['490298', '552576'], 비씨: ['41400318'], 롯데: ['5566', '3792'] };
+const allDates = uniq.map(dateOf).filter(Boolean).sort();
+const spanDays = allDates.length
+  ? Math.round((Date.parse(allDates.at(-1)) - Date.parse(allDates[0])) / 864e5) + 1 : 0;
+if (spanDays >= 10) {
+  const silent = Object.entries(ISSUER_BINS).filter(([, bins]) =>
+    Object.keys(aliasMap).some(no => bins.some(b => no.startsWith(b)))           // 우리가 쓰는 카드사이고
+    && !uniq.some(r => bins.some(b => String(r.cardNo || '').startsWith(b)))     // 이번 창에 한 건도 없다
+  ).map(([issuer]) => issuer);
+  if (silent.length) {
+    console.error(`\n⚠ 카드사 수집 끊김 의심: ${silent.join(', ')} — 이 파일(${allDates[0]}~${allDates.at(-1)}, ${spanDays}일)에 승인 0건.`);
+    console.error('   클로브 get_scraping_status 의 CARD_APPROVAL 자산 목록에 그 카드사가 있는지 확인하세요.');
+    console.error('   없으면 app.clobe.ai 에서 카드사를 재연결해야 합니다 — 적재·대조로는 못 잡습니다(양쪽 다 0).');
+  }
+}
+
 /* ── 4) 월별 요약 ──────────────────────────────────────────── */
 const byMonth = new Map();
 for (const r of live) {

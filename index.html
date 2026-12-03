@@ -13281,6 +13281,10 @@ const CARD_PLAN_ISSUERS = ['국민', '비씨', '신한', '롯데'];   // 정확�
 const CARD_PLAN_MONTHS  = 2;      // 대출과 같은 이유로 2개월 — 만든 만큼 사람이 지워야 한다
 const CARD_PRORATE_MIN_DAYS = 7;  // 이만큼 쌓여야 일할 환산을 쓴다(그 전엔 3개월 평균)
 
+/* 마지막 generateCardPlanned 실행에서 '승인 수집 끊김' 으로 의심된 카드사 —
+   [{ issuer, lastKey }]. 부팅 때 경고 토스트를 띄우는 데 쓴다(함수 자체는 토스트를 꺼서 부른다). */
+let _cardGapSuspects = [];
+
 /* 적재된 카드번호(마스킹)에서 '보이는 뒤자리' 를 뽑는다. `490298******9450` → `9450`,
    `************7823` → `7823`, 마스킹이 없으면 숫자 전체. */
 function cardVisibleTail(no){
@@ -13372,6 +13376,7 @@ function generateCardPlanned(showToastMsg = true){
   const [ty, tm] = today.split('-').map(Number);
   const todayDay = Number(today.slice(8, 10));
   let added = 0, updated = 0, stamped = 0;
+  const gapSuspects = [];
 
   for (const issuer of CARD_PLAN_ISSUERS) {
     /* 결제일은 카드사 안에서 같다(실측: 국민 15일·비씨 23일). 여러 장이면 첫 장 기준. */
@@ -13421,6 +13426,26 @@ function generateCardPlanned(showToastMsg = true){
       return keep;
     }).filter(v => v > 0);
     const avg = recent.length ? Math.round(recent.reduce((a,b)=>a+b,0) / recent.length) : 0;
+    const avgBasis = avgCut > 0 ? `최근 3개월 평균(대형 ${avgCut}건 제외)` : '최근 3개월 평균';
+
+    /* ⚠⚠ 승인 수집 끊김 감지 (2026-12-03 추가)
+       마지막으로 승인이 있던 달(lastKey) 다음 달이 **통째로 끝났는데도** 0건이면 끊김으로 본다.
+       실화: 클로브에서 신한카드 승인 수집이 2026-09-25 부터 끊겼다(수집 대상 목록에서 빠져 오류도
+       안 났다). 그 사이 신한 10월분 결제는 2.76억이었는데, 이 함수는 사용월 승인액 0 →
+       `amt>0` 에서 continue 해 **기존 예정 행 갱신까지 건너뛰었고**, 낡은 평균값이 근거 표시 없이
+       12월·1월·2월에 그대로 남아 있었다. 매일 적재 대조도 클로브 대비라 양쪽 0 이면 '통과' 였다.
+       → 끊긴 구간의 달은 금액을 0 으로 두지 않고(궤적에서 카드 대금이 통째로 빠지는 게 더 나쁘다 —
+         08-18 판단과 같다) 최근 3개월 평균으로 두되, **근거에 ⚠ 를 달아** 사람 눈에 띄게 한다.
+       ⚠ 진짜로 안 쓰게 된 카드사라면 card_data 에서 그 카드를 '해지' 로 바꾸면 경고가 사라진다. */
+    const lastKey = Object.keys(byMonth).filter(k => byMonth[k] > 0).sort().pop() || null;
+    let gap = false;
+    if (lastKey) {
+      let [gy, gm] = lastKey.split('-').map(Number);
+      if (++gm > 12) { gm = 1; gy++; }
+      gap = `${gy}-${String(gm).padStart(2,'0')}-${new Date(gy, gm, 0).getDate()}` < today;
+    }
+    if (gap) gapSuspects.push({ issuer, lastKey });
+    const gapBasis = `⚠ 수집 끊김 의심(${lastKey} 이후 승인 0건) · ${avgBasis}`;
 
     const offsets = [];
     if (payDay >= todayDay) offsets.push(0);
@@ -13443,7 +13468,10 @@ function generateCardPlanned(showToastMsg = true){
 
       /* 금액 3단계 — 실적 / 일할환산 / 평균 (근거는 위 주석) */
       let amt, basis;
-      if (useDone) {
+      if (gap && useKey > lastKey) {
+        amt   = avg;              // 끊긴 구간 — 0 이 아니라 평균으로, 근거에 ⚠ (위 주석)
+        basis = gapBasis;
+      } else if (useDone) {
         amt   = Math.round(byMonth[useKey] || 0);
         basis = `${useKey} 승인액`;
       } else if (useKey === today.slice(0, 7)) {
@@ -13451,10 +13479,10 @@ function generateCardPlanned(showToastMsg = true){
         const through = cardIngestWatermarkDay(useKey, todayDay - 1);
         const part = through >= CARD_PRORATE_MIN_DAYS ? cardApprovalUpTo(issuer, useKey, through) : 0;
         if (part > 0) { amt = Math.round(part * useLast / through); basis = `${useKey} 일할환산(${through}일)`; }
-        else          { amt = avg; basis = avgCut > 0 ? `최근 3개월 평균(대형 ${avgCut}건 제외)` : '최근 3개월 평균'; }
+        else          { amt = avg; basis = avgBasis; }
       } else {
         amt   = avg;
-        basis = avgCut > 0 ? `최근 3개월 평균(대형 ${avgCut}건 제외)` : '최근 3개월 평균';
+        basis = avgBasis;
       }
       if (!(amt > 0)) continue;
 
@@ -13507,6 +13535,9 @@ function generateCardPlanned(showToastMsg = true){
     }
   }
 
+  _cardGapSuspects = gapSuspects;
+  if (gapSuspects.length)
+    console.warn('[card] 승인 수집 끊김 의심:', gapSuspects.map(g => `${g.issuer}(${g.lastKey} 이후 0건)`).join(', '));
   if (added > 0 || updated > 0 || stamped > 0) {
     if (added > 0) cfData.sort((a,b) => a.date.localeCompare(b.date));
     saveData();     // stamped 만 있어도 저장해야 한다 — 스탬프가 사람 수정을 지키는 근거다
@@ -17622,6 +17653,11 @@ document.getElementById('cat-download-btn').addEventListener('click', () => {
     if (recurGenerated2 > 0) showToast(`🔄 반복 거래 ${recurGenerated2}건 예정 항목 생성됐습니다.`, 'green');
     if (loanGenerated > 0) showToast(`🏦 대출 이자 예정 ${loanGenerated}건이 생성됐습니다 (추정치 — 실제 출금 후 예정 행을 지워 주세요).`, 'green');
     if (cardGenerated > 0) showToast(`💳 카드 대금 예정 ${cardGenerated}건이 생성됐습니다 (추정치 — 실제 결제 후 예정 행을 지워 주세요).`, 'green');
+    /* 카드 승인 수집 끊김 — 클로브가 오류 없이 조용히 빠뜨리는 유형이라 여기서 말하지 않으면 아무도 모른다 */
+    if (_cardGapSuspects.length) showToast(
+      `⚠ 카드 승인 수집 끊김 의심: ${_cardGapSuspects.map(g => `${g.issuer}(${g.lastKey} 이후 0건)`).join(', ')}`
+      + ' — app.clobe.ai 에서 카드사 재연결이 필요합니다. 대금 예정은 최근 3개월 평균으로 둡니다.',
+      'red', { ms: 12000 });
 
     // 딥링크 처리 — Supabase 데이터 로드 완료 후 탭 전환 + renderWeeklyReport() 재실행
     // (조기 처리에서 skipRender=true 로 탭만 열었으므로, 여기서 데이터와 함께 전체 렌더)

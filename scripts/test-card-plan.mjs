@@ -45,7 +45,7 @@ const consts = html.match(/const CARD_PLAN_ISSUERS[\s\S]*?const CARD_PRORATE_MIN
 let TODAY = '2026-08-18';
 const prelude = `
   let cfData=[], cardData=[], corpCardTxData=[], _cardLoaded=true, _cfIdCounter=1000;
-  let saves=0, toasts=[];
+  let saves=0, toasts=[], _cardGapSuspects=[];
   const todayKST = () => TODAY;
   const getBigCat = () => '고정비';
   const saveData = () => { saves++; };
@@ -61,6 +61,7 @@ const src = prelude + consts + '\n' + NAMES.map(grab).join('\n') + `
     set cards(v){ cardData = v; }, set tx(v){ corpCardTxData = v; },
     run: (t) => generateCardPlanned(t),
     get saves(){ return saves; }, resetSaves(){ saves = 0; },
+    get gaps(){ return _cardGapSuspects; },
   };
 `;
 new Function('TODAY', src)(TODAY);
@@ -186,6 +187,26 @@ setup([], '2026-09-01'); api.run(false);
 const r8 = api.cf.find(r => r.card_bill_id==='card_국민' && r.date==='2026-09-15');
 check('실적 사용', r8?.out, 1600000);
 check('근거', r8?.card_basis, '2026-08 승인액');
+
+console.log('\n[9] 승인 수집 끊김 — 마지막 승인월 다음 달이 통째로 0건이면 ⚠ + 평균으로 갱신');
+/* 실화(2026-12-03): 신한 승인이 2026-09-24 이후 클로브에서 끊겼다. 사용월 승인액 0 → amt>0 에서
+   continue 해 기존 12/15 행(낡은 평균 13,599,055)이 근거 표시 없이 그대로 남아 있었다. */
+const GAP_TX = ['07','08','09'].map(m => ({ card_no:'************0814', use_date:`2026-${m}-10`, billing_amount:3000000 }));
+const findOn = (d) => api.cf.find(r => r.card_bill_id==='card_국민' && r.date===d);
+api.today = '2026-12-03'; api.cards = CARDS; api.tx = GAP_TX; api.resetSaves();
+api.cf = [cardRow({ date:'2026-12-15', out:13599055, est:13599055 })];   // 끊기기 전에 만들어진 낡은 행
+api.run(false);
+const GAP_BASIS = '⚠ 수집 끊김 의심(2026-09 이후 승인 0건) · 최근 3개월 평균';
+check('낡은 행이 평균으로 갱신', findOn('2026-12-15')?.out, 3000000);
+check('근거에 ⚠ 표시', findOn('2026-12-15')?.card_basis, GAP_BASIS);
+check('다음 달 행도 ⚠', findOn('2027-01-15')?.card_basis, GAP_BASIS);
+check('의심 카드사 기록', api.gaps, [{ issuer:'국민', lastKey:'2026-09' }]);
+
+console.log('\n[9b] 다음 달이 아직 안 끝났으면 끊김으로 보지 않는다');
+/* 10/20 기준 마지막 승인이 9월이어도 10월은 진행 중이라 판단 보류 — 오탐 방지 */
+api.today = '2026-10-20'; api.cf = []; api.resetSaves(); api.run(false);
+check('의심 없음', api.gaps, []);
+check('근거 정상', findOn('2026-11-16')?.card_basis ?? findOn('2026-11-15')?.card_basis, '최근 3개월 평균');
 
 console.log(`\n${fail === 0 ? '✅ 전부 통과' : '❌ 실패 ' + fail + '건'} (${pass}/${pass+fail})`);
 process.exitCode = fail ? 1 : 0;
