@@ -237,7 +237,9 @@ try {
     const toDashNo = (iss, last4s) => { for (const [k, v] of Object.entries(dashCardNo)) { const [i, t] = k.split('|'); if (i === iss && t && [...last4s].some(l => l.endsWith(t))) return v; } return null; };
     const acctNew = m => (NEW_ACCT.find(([re]) => re.test(m)) || [null, '미분류'])[1];
     const unmapped = [];
+    const freshIds = new Set();   // 새로 만든 행(탭에 짝 없음) — 계정은 사람이 지정할 몫
     const newRow = (a, amount, memo, merchant) => {
+      freshIds.add(a.id);
       const no = toDashNo(a.iss, a.last4s);
       if (!no || !ALIAS[no]) unmapped.push(`${a.iss} …${[...a.last4s][0]}`);
       return { use_date: a.date, card_alias: (no && ALIAS[no]) || '', card_no: no || '', merchant, billing_amount: amount, memo, approval_id: a.id };
@@ -262,16 +264,19 @@ try {
     const curSum = D.reduce((t, d) => t + d.amt, 0);
     const outM = out.filter(r => r.use_date >= `${M}-01` && r.use_date <= MEND);
     const dupKeys = out.length - new Set(out.map(r => r.approval_id)).size;
-    const unclassified = out.filter(r => r.memo === '미분류' || !r.memo).length;
+    /* 미분류 = 이번에 새로 생긴 행 중 계정 못 붙인 것(사람이 지정할 몫). 매칭 행은 탭 계정을 그대로 옮기므로 원래 비어 있던 건 따로 센다 */
+    const blank = r => r.memo === '미분류' || !r.memo;
+    const unclassified = out.filter(r => blank(r) && freshIds.has(r.approval_id)).length;
+    const inheritedBlank = out.filter(r => blank(r) && !freshIds.has(r.approval_id)).length;
     Object.assign(result, {
       current: { rows: D.length, sum: curSum },
       after: { rows: outM.length + keepNoCard.length, sum: sum(outM) + keepNoCard.reduce((t, d) => t + d.amt, 0) },
       matched, amountChanged: changed, newRows: added, boundary, catchup: catchup.length,
-      keptNoCard: keepNoCard.length, deleted: gone.length, unclassified, unmappedCards: [...new Set(unmapped)],
+      keptNoCard: keepNoCard.length, deleted: gone.length, unclassified, inheritedBlank, unmappedCards: [...new Set(unmapped)],
     });
     say(`탭 ${M} ${D.length}건 ${won(curSum)} → 교체 후 ${result.after.rows}건 ${won(result.after.sum)} (차 ${won(result.after.sum - curSum)})`);
     if (catchup.length) say('  보충:', catchup.map(b => `${b.date} ${b.iss} ${b.merchant} ${won(b.amt + b.fee)} (결제 ${b.payDt})`).join(' / '));
-    say(`  매칭 ${matched}(금액변경 ${changed}) · 청구에만 ${added} · 경계 ${boundary} · 보충 ${catchup.length} · 미등록카드 유지 ${keepNoCard.length} · 삭제 ${gone.length} · 미분류 ${unclassified}`);
+    say(`  매칭 ${matched}(금액변경 ${changed}) · 청구에만 ${added} · 경계 ${boundary} · 보충 ${catchup.length} · 미등록카드 유지 ${keepNoCard.length} · 삭제 ${gone.length} · 새 행 미분류 ${unclassified} · (기존부터 계정 빈 행 ${inheritedBlank})`);
     if (gone.length) say('  삭제(청구에 없음):', gone.slice(0, 8).map(d => `${d.use_date} ${d.merchant} ${won(d.amt)}`).join(' / '));
     if (dupKeys) throw new Error(`청구 키 중복 ${dupKeys}건`);
     if (unmapped.length) result.messages.push(`별칭 매핑 없는 카드: ${[...new Set(unmapped)].join(', ')} — card-alias-map.json 에 추가 필요`);
