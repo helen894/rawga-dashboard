@@ -77,8 +77,26 @@ if (sameQuery && dedup.size !== totals[0]) {
 }
 
 const dates = [...dedup.values()].map(r => day(r.usedAt)).filter(Boolean).sort();
-const from = FROM || dates[0];
 const to   = TO   || dates[dates.length - 1];
+
+/* ── 청구 확정 구간은 대조에서 뺀다 (2026-12-08) ─────────────────────────
+   use_date <= confirmedThrough 는 아마란스 청구(A10B:)로 교체돼 클로브 승인이 일부러 없다.
+   빼지 않으면 월요일 60일 스윕마다 그 구간 클로브 승인이 전부 '누락' 으로 잡혀 오경보가 난다.
+   replaced(교체로 지운 클로브 id — 해외 경계 11/01 건 등)도 같은 이유로 뺀다.
+   ⚠ 여기 fetch 는 아래 경고(process.exit 금지)보다 앞이지만, 실패하면 exitCode 로만 표시한다. */
+const SECRET_EARLY = readFileSync('C:/Users/RAWGA/AppData/Local/rawga/bank-sync.secret', 'utf8').trim();
+const metaRes = await fetch('https://invcrngnxzvmkgzxixvh.supabase.co/functions/v1/card-ingest', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', apikey: 'sb_publishable_tHnMnc-2W0dTu3ACNUSlGw_7jxxK-75', Authorization: 'Bearer sb_publishable_tHnMnc-2W0dTu3ACNUSlGw_7jxxK-75' },
+  body: JSON.stringify({ secret: SECRET_EARLY, billingMeta: { list: true } }),
+}).then(r => r.json()).catch(() => null);
+if (!metaRes?.ok) { console.error('청구 확정 구간을 읽지 못했습니다 — 대조를 중단합니다(그대로 돌리면 확정 구간 전체가 누락으로 잡힘).'); process.exitCode = 1; }
+const CONFIRMED = metaRes?.after?.confirmedThrough || '';
+const REPLACED  = new Set(metaRes?.replacedIds || []);
+const nextDay = d => new Date(Date.parse(d + 'T00:00:00Z') + 864e5).toISOString().slice(0, 10);
+const from0 = FROM || dates[0];
+const from  = CONFIRMED && from0 <= CONFIRMED ? nextDay(CONFIRMED) : from0;
+if (from !== from0) console.log(`ℹ ${from0} ~ ${CONFIRMED} 은 청구 확정 구간(아마란스 청구로 교체)이라 대조에서 뺍니다.`);
 
 /* 취소(순액 0)는 우리가 일부러 안 넣으므로 대조 대상에서 뺀다 */
 const valid = new Map();
@@ -87,6 +105,7 @@ for (const [id, r] of dedup) {
   const net = Number(r.remainingUsedAmountKrw ?? r.usedAmountKrw) || 0;
   if (day(r.usedAt) < from || day(r.usedAt) > to) continue;
   if (net === 0) { cancelled++; continue; }
+  if (REPLACED.has(String(id))) continue;   // 청구로 교체된 경계 건
   valid.set(id, { net, date: day(r.usedAt), card: String(r.cardNo || ''), store: String(r.memberStoreName || '').trim() });
 }
 
@@ -101,13 +120,17 @@ for (const [id, r] of dedup) {
    (2026-08-22). 반드시 분기로 뒤 코드를 막을 것 — 아래 else 가 그 역할이다.
    위쪽 인자·빈파일 검사는 fetch 전이라 process.exit 그대로 둬도 안전하다. */
 const secret = readFileSync(SECRET_PATH, 'utf8').trim();
-const res = await fetch(ENDPOINT, {
+const res = !metaRes?.ok || from > to ? null : await fetch(ENDPOINT, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', apikey: PK, Authorization: `Bearer ${PK}` },
   body: JSON.stringify({ secret, inspect: { from, to } }),
 });
-const text = await res.text();
-if (!text.trim().startsWith('{')) {
+const text = res ? await res.text() : '';
+if (!metaRes?.ok) {
+  // 위에서 이미 알림
+} else if (from > to) {
+  console.log(`대조 통과 — 조회 기간 전체가 청구 확정 구간(~${CONFIRMED})이라 대조할 클로브 승인이 없습니다.`);
+} else if (!text.trim().startsWith('{')) {
   console.error(`조회 실패 HTTP ${res.status}`);
   process.exitCode = 1;
 } else {
