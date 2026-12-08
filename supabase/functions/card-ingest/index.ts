@@ -20,6 +20,21 @@
  *   복합키를 전체에 걸면 뒤 건이 중복으로 버려진다 — 2026-07 적재에서 5건 534,900원 누락.
  *   approval_id 가 있는 행끼리는 1)이 이미 정확히 막으므로 복합키를 볼 이유가 없다.
  *
+ * ★ 청구 확정 구간 차단 (2026-12-04)
+ *   은행 결제와 원단위로 맞는 아마란스 '신용카드(청구)'(ACB4030) 로 이미 교체한 기간에
+ *   클로브 승인 행이 다시 들어오면 같은 사용이 두 번 잡힌다(키 체계가 달라 approval_id 중복차단에 안 걸림).
+ *   그래서 cat_data 'corp_card_billing_meta' = { confirmedThrough, replaced[] } 를 두고 적재 모드에서
+ *     • approval_id 가 'A10B:' 로 시작하지 않는 행(=클로브 승인)이
+ *       use_date <= confirmedThrough 이거나 replaced 목록(교체로 지운 클로브 approval_id)에 있으면 **거부**한다.
+ *       → 응답 blocked / blockedRows. 거부는 오류가 아니다(그 기간은 청구가 원본이라는 뜻).
+ *     • replaced 가 따로 필요한 이유: 해외 결제는 청구 사용일(10/31)과 클로브 사용일(11/01)이
+ *       하루 어긋나, 날짜 기준만으로는 교체로 지운 11/01 클로브 행이 다시 들어온다.
+ *   'A10B:' 행(청구)은 차단 대상이 아니고, 환불·취소 청구가 있어 **음수 금액도 받는다**(0 은 거부).
+ *   설정: { secret, billingMeta: { confirmedThrough?, addReplaced?: [...], force? } }
+ *     confirmedThrough 는 앞으로만 움직인다(되돌리려면 force:true). 빈 객체면 현재 값만 돌려준다.
+ *     ⚠ 순서: 교체 전에 billingMeta 를 먼저 건다 → 그 사이 클로브 적재가 돌아도 지울 행이 되살아나지 않는다.
+ *   적재 모드에 dryRun:true 를 주면 저장하지 않고 결과만 돌려준다.
+ *
  * 세 가지 모드:
  *   • 적재  { secret, rows:  [{use_date, card_alias, card_no, merchant, billing_amount, memo, approval_id}] }
  *     같은 approval_id 가 이미 있고 **billing_amount 만 달라졌으면 그 금액을 갱신**한다(amended).
@@ -102,12 +117,69 @@ Deno.serve(async (req) => {
   const aliasRange = Array.isArray(body?.aliasRange) ? body.aliasRange : [];
   const inspect = (body?.inspect && typeof body.inspect === 'object' && !Array.isArray(body.inspect))
     ? body.inspect as Record<string, unknown> : null;
+  const billingMeta = (body?.billingMeta && typeof body.billingMeta === 'object' && !Array.isArray(body.billingMeta))
+    ? body.billingMeta as Record<string, unknown> : null;
   const modes = [(rows.length || cancels.length) ? 'rows' : '', patch.length ? 'patch' : '', aliasFill ? 'aliasFill' : '',
-    aliasRange.length ? 'aliasRange' : '', inspect ? 'inspect' : ''].filter(Boolean);
+    aliasRange.length ? 'aliasRange' : '', inspect ? 'inspect' : '', billingMeta ? 'billingMeta' : ''].filter(Boolean);
   if (modes.length > 1)  return json({ ok: false, error: `모드는 하나만: ${modes.join(', ')}` }, 400);
-  if (modes.length === 0) return json({ ok: false, error: 'rows / cancels / patch / aliasFill / aliasRange 없음' }, 400);
+  if (modes.length === 0) return json({ ok: false, error: 'rows / cancels / patch / aliasFill / aliasRange / inspect / billingMeta 없음' }, 400);
 
   try {
+    /* ── 청구 확정 메타 (머리말 '청구 확정 구간 차단') ──────────── */
+    const META_KEY = 'corp_card_billing_meta';
+    const metaRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/cat_data?key=eq.${META_KEY}&select=key,data`,
+      { headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}` } },
+    );
+    // 메타를 못 읽으면 차단이 조용히 꺼진다 → 적재 자체를 멈춘다
+    if (!metaRes.ok) throw new Error(`청구확정 메타 읽기 실패: ${metaRes.status}`);
+    let meta: { confirmedThrough: string; replaced: string[]; updatedAt: string } = { confirmedThrough: '', replaced: [], updatedAt: '' };
+    {
+      let m: any = (await metaRes.json())?.[0]?.data;
+      if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+      if (m && typeof m === 'object') meta = {
+        confirmedThrough: str(m.confirmedThrough),
+        replaced: Array.isArray(m.replaced) ? m.replaced.map((v: unknown) => str(v)).filter(Boolean) : [],
+        updatedAt: str(m.updatedAt),
+      };
+    }
+
+    if (billingMeta) {
+      const next = { ...meta, replaced: [...meta.replaced] };
+      const ct = str(billingMeta.confirmedThrough);
+      if (ct) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(ct)) return json({ ok: false, error: `confirmedThrough 형식은 YYYY-MM-DD (${ct})` }, 400);
+        if (meta.confirmedThrough && ct < meta.confirmedThrough && billingMeta.force !== true)
+          return json({ ok: false, error: `confirmedThrough 는 앞으로만: 현재 ${meta.confirmedThrough} → ${ct} 는 force:true 필요` }, 409);
+        next.confirmedThrough = ct;
+      }
+      const add = Array.isArray(billingMeta.addReplaced) ? billingMeta.addReplaced.map((v) => str(v)).filter(Boolean) : [];
+      const bad = add.filter((a) => a.startsWith('A10B:'));
+      if (bad.length) return json({ ok: false, error: `addReplaced 에 청구키(A10B:)는 넣을 수 없습니다: ${bad.slice(0, 3).join(', ')}` }, 400);
+      const set = new Set(next.replaced);
+      let addedIds = 0;
+      for (const a of add) if (!set.has(a)) { set.add(a); addedIds++; }
+      next.replaced = [...set];
+      const changed = next.confirmedThrough !== meta.confirmedThrough || addedIds > 0;
+      if (changed && billingMeta.dryRun !== true) {
+        next.updatedAt = new Date().toISOString();
+        const put = await fetch(`${SUPABASE_URL}/rest/v1/cat_data?on_conflict=key`, {
+          method: 'POST',
+          headers: {
+            apikey: SERVICE_ROLE,
+            Authorization: `Bearer ${SERVICE_ROLE}`,
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify([{ key: META_KEY, data: next }]),
+        });
+        if (!put.ok) throw new Error(`청구확정 메타 저장 실패: ${put.status} ${(await put.text()).slice(0, 200)}`);
+      }
+      return json({ ok: true, mode: 'billingMeta', dryRun: billingMeta.dryRun === true, changed, addedReplaced: addedIds,
+        before: { confirmedThrough: meta.confirmedThrough, replaced: meta.replaced.length, updatedAt: meta.updatedAt },
+        after:  { confirmedThrough: next.confirmedThrough, replaced: next.replaced.length, updatedAt: next.updatedAt } });
+    }
+
     // 1) 기존 데이터 읽기
     const getRes = await fetch(
       `${SUPABASE_URL}/rest/v1/cat_data?key=eq.corp_card_tx_data&select=key,data`,
@@ -350,8 +422,11 @@ Deno.serve(async (req) => {
       cur = kept;
     }
 
-    let added = 0, skipped = 0, amended = 0;
+    let added = 0, skipped = 0, amended = 0, blocked = 0;
     const amendments: Array<Record<string, unknown>> = [];
+    const blockedRows: Array<Record<string, unknown>> = [];
+    const replacedSet = new Set(meta.replaced);
+    const dryRun = body?.dryRun === true;
     const now = Date.now();
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
@@ -365,7 +440,19 @@ Deno.serve(async (req) => {
         memo:           str(r.memo),
         approval_id:    str(r.approval_id),
       };
-      if (!rec.use_date || rec.billing_amount <= 0) { skipped++; continue; }
+      const isBilling = rec.approval_id.startsWith('A10B:');
+      /* 청구 확정 구간의 클로브 행은 거부 — 머리말 '청구 확정 구간 차단' 참고.
+         금액 갱신(amend) 경로보다 앞이라 확정 구간의 클로브 금액 변경도 막힌다. */
+      const isReplaced = !!rec.approval_id && replacedSet.has(rec.approval_id);
+      if (!isBilling && (isReplaced || (meta.confirmedThrough && rec.use_date && rec.use_date <= meta.confirmedThrough))) {
+        blocked++;
+        if (blockedRows.length < 50) blockedRows.push({
+          approval_id: rec.approval_id, use_date: rec.use_date, merchant: rec.merchant,
+          billing_amount: rec.billing_amount, why: isReplaced ? 'replaced' : 'confirmedThrough',
+        });
+        continue;
+      }
+      if (!rec.use_date || (isBilling ? rec.billing_amount === 0 : rec.billing_amount <= 0)) { skipped++; continue; }
       if (rec.approval_id && byApproval.has(rec.approval_id)) {
         /* ── 같은 승인건이 이미 있다: 금액이 달라졌으면 최신값으로 맞춘다 ──────────
            **해외 결제는 원화 금액이 나중에 확정된다.** 최초엔 아주 작은 값으로 들어왔다가
@@ -397,6 +484,11 @@ Deno.serve(async (req) => {
 
     cur.sort((a, b) => String(b.use_date || '').localeCompare(String(a.use_date || '')));  // 최신순(대시보드와 동일)
 
+    const confirmed = { confirmedThrough: meta.confirmedThrough, replaced: meta.replaced.length };
+    const result = { added, skipped, amended, amendments: amendments.slice(0, 50), removed, removedRows,
+      blocked, blockedRows, confirmed, total: cur.length };
+    if (dryRun) return json({ ok: true, dryRun: true, ...result });
+
     const put = await fetch(`${SUPABASE_URL}/rest/v1/cat_data?on_conflict=key`, {
       method: 'POST',
       headers: {
@@ -409,7 +501,7 @@ Deno.serve(async (req) => {
     });
     if (!put.ok) throw new Error(`cat_data 저장 실패: ${put.status} ${(await put.text()).slice(0, 200)}`);
 
-    return json({ ok: true, added, skipped, amended, amendments: amendments.slice(0, 50), removed, removedRows, total: cur.length });
+    return json({ ok: true, ...result });
   } catch (e) {
     return json({ ok: false, error: String((e as Error)?.message || e) }, 500);
   }

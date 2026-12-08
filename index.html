@@ -14730,6 +14730,20 @@ function normalizeCorpCardTxRow(row) {
 /* ===== 법인카드 청구내역 — 업로드 처리 ===== */
 let _pendingCCTxRows = [];
 
+/* ===== 청구 확정 구간 (2026-12-04) =====
+ * use_date <= confirmedThrough 인 구간은 아마란스 '신용카드(청구)' 로 교체돼 은행 결제와 원단위로 맞춰져 있다.
+ * 엑셀(승인내역) 업로드가 그 구간에 행을 더하면 같은 사용이 두 번 잡히고, '전체 교체' 는 확정분을 통째로 지운다.
+ * Edge card-ingest 가 같은 메타(cat_data 'corp_card_billing_meta')로 클로브 적재를 막고, 여기는 수기 업로드를 막는다.
+ * 메타를 못 읽으면(로그인 상태인데 조회 실패) 업로드를 멈춘다 — 조용히 차단이 꺼지는 게 더 위험하다. */
+async function loadCCBillingMeta() {
+  if (typeof _isInitialized === 'undefined' || !_isInitialized) return { confirmedThrough: '' };
+  const { data, error } = await _supa.from('cat_data').select('data').eq('key', 'corp_card_billing_meta').maybeSingle();
+  if (error) throw new Error('청구 확정 구간을 읽지 못했습니다: ' + (error.message || error));
+  let m = data?.data;
+  if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+  return { confirmedThrough: String(m?.confirmedThrough || '') };
+}
+
 function handleCCTxFileSelect(e) {
   const file = e.target.files[0];
   if (!file) return;
@@ -14831,14 +14845,31 @@ function showCCTxUploadModal(total, dupeCount, sheetName, voided = 0) {
     </label>
     <label style="display:block;font-size:12px;cursor:pointer">
       <input type="radio" name="cctx-mode" value="replace" style="margin-right:6px">전체 교체 &mdash; 기존 데이터 삭제 후 새 파일로 완전 교체
-    </label>`;
+    </label>
+    <div id="cctx-confirmed-note" style="margin-top:12px;font-size:11.5px;color:var(--text3)"></div>`;
   document.getElementById('cctx-upload-modal').classList.remove('hidden');
+  loadCCBillingMeta().then(({ confirmedThrough }) => {
+    const el = document.getElementById('cctx-confirmed-note');
+    if (!el || !confirmedThrough) return;
+    const n = _pendingCCTxRows.filter(r => r.use_date && r.use_date <= confirmedThrough).length;
+    el.textContent = `청구 확정 구간(~${confirmedThrough})은 은행 결제와 맞춘 청구 데이터라 업로드로 바뀌지 않습니다.`
+      + (n ? ` 이 파일의 ${n.toLocaleString()}건은 그 구간이라 제외됩니다. '전체 교체' 도 그 구간은 남깁니다.` : '');
+  }).catch(e => {
+    const el = document.getElementById('cctx-confirmed-note');
+    if (el) { el.style.color = 'var(--red)'; el.textContent = e.message; }
+  });
 }
 
 async function applyCCTxUpload() {
   const modeEl = document.querySelector('input[name="cctx-mode"]:checked');
   const mode = modeEl ? modeEl.value : 'add';
-  const rows = _pendingCCTxRows;
+  let confirmedThrough = '';
+  try { ({ confirmedThrough } = await loadCCBillingMeta()); }
+  catch (e) { alert(e.message + '\n\n업로드를 중단했습니다.'); return; }
+  const inConfirmed = r => !!confirmedThrough && !!r.use_date && r.use_date <= confirmedThrough;
+  const rows = _pendingCCTxRows.filter(r => !inConfirmed(r));
+  const blockedN = _pendingCCTxRows.length - rows.length;
+  const blockedMsg = blockedN ? ` · 청구 확정 구간(~${confirmedThrough}) ${blockedN.toLocaleString()}건 제외` : '';
 
   // 저장 실패 시 복원을 위해 변경 전 상태 백업 (tx + columns + accounts)
   const backup = {
@@ -14849,8 +14880,10 @@ async function applyCCTxUpload() {
 
   let successMsg = '';
   if (mode === 'replace') {
-    corpCardTxData = rows;
-    successMsg = `✅ ${corpCardTxData.length.toLocaleString()}건으로 전체 교체`;
+    const kept = corpCardTxData.filter(inConfirmed);   // 청구 확정분은 교체 대상이 아니다
+    corpCardTxData = [...kept, ...rows];
+    successMsg = `✅ ${rows.length.toLocaleString()}건으로 전체 교체`
+      + (kept.length ? ` (청구 확정분 ${kept.length.toLocaleString()}건 유지)` : '');
   } else {
     const existingKeys = new Set(corpCardTxData.map(r => `${r.use_date}|${r.card_no}|${r.card_alias}|${r.merchant}|${r.billing_amount}`));
     const newOnly = rows.filter(r => !existingKeys.has(`${r.use_date}|${r.card_no}|${r.card_alias}|${r.merchant}|${r.billing_amount}`));
@@ -14889,7 +14922,7 @@ async function applyCCTxUpload() {
   renderCorpCardTab();                                           // 상단 집계 표 갱신
   renderCCTxTable();
   const prunedMsg = prunedUpload.length ? ` (계정과목 ${prunedUpload.length}개 정리됨)` : '';
-  showToast(`${successMsg}${prunedMsg}`, 'green');
+  showToast(`${successMsg}${blockedMsg}${prunedMsg}`, 'green');
 }
 
 /* ===== 법인카드 청구내역 — 카드 별칭 필터 갱신 ===== */

@@ -377,7 +377,11 @@ if (!res.ok || out.ok === false) {
   process.exit(3);
 }
 console.log(`
-적재 완료 — 추가 ${out.added} · 금액 갱신 ${out.amended ?? 0} · 취소 삭제 ${out.removed ?? 0} · 중복 skip ${out.skipped} · 카드내역 총 ${out.total}건`);
+적재 완료 — 추가 ${out.added} · 금액 갱신 ${out.amended ?? 0} · 취소 삭제 ${out.removed ?? 0} · 중복 skip ${out.skipped} · 청구확정 차단 ${out.blocked ?? 0} · 카드내역 총 ${out.total}건`);
+/* 청구 확정 구간(아마란스 청구로 교체된 기간)의 클로브 행은 Edge 가 거부한다 — 정상이다.
+   그 기간 숫자는 은행 결제와 원단위로 맞춘 청구가 원본이라 승인 행을 더하면 이중계상이 된다. */
+if (out.blocked > 0)
+  console.log(`   ↳ 청구 확정 구간(~${out.confirmed?.confirmedThrough}) 클로브 ${out.blocked}건은 적재하지 않음(정상 — 그 기간 원본은 아마란스 청구)`);
 /* 금액 갱신은 조용히 넘기면 안 된다 — 이미 적재된 과거 숫자가 바뀌는 일이라 사람이 알아야 한다.
    해외 결제 원화 확정액이 늦게 오는 게 정상 사유다(2026-08-18 확인). 국내 건이 바뀌면 이상 신호. */
 if (out.removed > 0) {
