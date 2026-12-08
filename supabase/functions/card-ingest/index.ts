@@ -30,10 +30,14 @@
  *     • replaced 가 따로 필요한 이유: 해외 결제는 청구 사용일(10/31)과 클로브 사용일(11/01)이
  *       하루 어긋나, 날짜 기준만으로는 교체로 지운 11/01 클로브 행이 다시 들어온다.
  *   'A10B:' 행(청구)은 차단 대상이 아니고, 환불·취소 청구가 있어 **음수 금액도 받는다**(0 은 거부).
- *   설정: { secret, billingMeta: { confirmedThrough?, addReplaced?: [...], force? } }
+ *   설정: { secret, billingMeta: { confirmedThrough?, addReplaced?: [...], removeReplaced?: [...], force?, dryRun?, list? } }
  *     confirmedThrough 는 앞으로만 움직인다(되돌리려면 force:true). 빈 객체면 현재 값만 돌려준다.
+ *     removeReplaced(차단 해제)도 force:true 필요. 되돌리기 절차는 scripts/card-billing-rollback.mjs.
  *     ⚠ 순서: 교체 전에 billingMeta 를 먼저 건다 → 그 사이 클로브 적재가 돌아도 지울 행이 되살아나지 않는다.
  *   적재 모드에 dryRun:true 를 주면 저장하지 않고 결과만 돌려준다.
+ *   적재 모드 bypassConfirmed:true 는 이 차단을 건너뛴다 — **교체 되돌리기(백업 복원) 전용**.
+ *     확정 구간을 날짜 하나로 표시하므로, 가운데 기간(예: 3~6월)을 되돌리려면 이게 필요하다.
+ *     건너뛴 건수는 bypassed 로 돌려준다.
  *
  * 세 가지 모드:
  *   • 적재  { secret, rows:  [{use_date, card_alias, card_no, merchant, billing_amount, memo, approval_id}] }
@@ -43,6 +47,7 @@
  *     `cancels: ["<approval_id>", ...]` 를 같이 보내면 **그 승인건을 삭제**한다(취소 반영).
  *     적재 스크립트가 순액 0 인 건을 rows 에서 빼기 때문에, 그 목록을 따로 줘야 Edge 가 안다.
  *     지운 행은 removedRows 로 돌려준다 — 되돌릴 수 없으니 호출부가 사람에게 보여줘야 한다.
+ *     `removeIds: ["<_id>", ...]` 는 행 _id 로 지운다(approval_id 없는 수기분용, _id 는 inspect 로 확인).
  *   • 수정  { secret, patch: [{approval_id | _id, memo?, billing_amount?}] }
  *     선택자는 approval_id 또는 _id. 수기 업로드분은 approval_id 가 없어 _id 로만 잡힌다
  *     (_id 는 inspect 로 확인). 금액 수정은 청구 확정액으로 맞출 때 쓴다.
@@ -111,6 +116,10 @@ Deno.serve(async (req) => {
      HOTEL 167,771원이 9/1 적재 후 전액취소됐는데 9월 사용액에 그대로 남아 있었다. */
   const cancels = Array.isArray(body?.cancels)
     ? [...new Set(body.cancels.map((v: unknown) => String(v ?? '').trim()).filter(Boolean))] : [];
+  /* removeIds: 행 _id 로 지운다. 1~6월 수기 엑셀분은 approval_id 가 없어 cancels 로는 못 지운다
+     (청구 교체 때 필요 — 2026-12-08). 지운 행은 cancels 와 같이 removedRows 로 돌려준다. */
+  const removeIds = Array.isArray(body?.removeIds)
+    ? [...new Set(body.removeIds.map((v: unknown) => String(v ?? '').trim()).filter(Boolean))] : [];
   const patch = Array.isArray(body?.patch) ? body.patch : [];
   const aliasFill = (body?.aliasFill && typeof body.aliasFill === 'object' && !Array.isArray(body.aliasFill))
     ? body.aliasFill as Record<string, unknown> : null;
@@ -119,7 +128,7 @@ Deno.serve(async (req) => {
     ? body.inspect as Record<string, unknown> : null;
   const billingMeta = (body?.billingMeta && typeof body.billingMeta === 'object' && !Array.isArray(body.billingMeta))
     ? body.billingMeta as Record<string, unknown> : null;
-  const modes = [(rows.length || cancels.length) ? 'rows' : '', patch.length ? 'patch' : '', aliasFill ? 'aliasFill' : '',
+  const modes = [(rows.length || cancels.length || removeIds.length) ? 'rows' : '', patch.length ? 'patch' : '', aliasFill ? 'aliasFill' : '',
     aliasRange.length ? 'aliasRange' : '', inspect ? 'inspect' : '', billingMeta ? 'billingMeta' : ''].filter(Boolean);
   if (modes.length > 1)  return json({ ok: false, error: `모드는 하나만: ${modes.join(', ')}` }, 400);
   if (modes.length === 0) return json({ ok: false, error: 'rows / cancels / patch / aliasFill / aliasRange / inspect / billingMeta 없음' }, 400);
@@ -156,11 +165,17 @@ Deno.serve(async (req) => {
       const add = Array.isArray(billingMeta.addReplaced) ? billingMeta.addReplaced.map((v) => str(v)).filter(Boolean) : [];
       const bad = add.filter((a) => a.startsWith('A10B:'));
       if (bad.length) return json({ ok: false, error: `addReplaced 에 청구키(A10B:)는 넣을 수 없습니다: ${bad.slice(0, 3).join(', ')}` }, 400);
+      /* removeReplaced: 교체를 되돌릴 때(백업의 클로브 행을 다시 넣기 전에) 차단을 푼다.
+         차단을 약하게 만드는 쪽이라 force:true 를 요구한다 — confirmedThrough 후퇴와 같은 규칙. */
+      const rm = Array.isArray(billingMeta.removeReplaced) ? billingMeta.removeReplaced.map((v) => str(v)).filter(Boolean) : [];
+      if (rm.length && billingMeta.force !== true)
+        return json({ ok: false, error: `removeReplaced 는 차단을 푸는 작업이라 force:true 필요 (${rm.length}건)` }, 409);
       const set = new Set(next.replaced);
-      let addedIds = 0;
+      let addedIds = 0, removedIds = 0;
       for (const a of add) if (!set.has(a)) { set.add(a); addedIds++; }
+      for (const a of rm) if (set.delete(a)) removedIds++;
       next.replaced = [...set];
-      const changed = next.confirmedThrough !== meta.confirmedThrough || addedIds > 0;
+      const changed = next.confirmedThrough !== meta.confirmedThrough || addedIds > 0 || removedIds > 0;
       if (changed && billingMeta.dryRun !== true) {
         next.updatedAt = new Date().toISOString();
         const put = await fetch(`${SUPABASE_URL}/rest/v1/cat_data?on_conflict=key`, {
@@ -175,9 +190,10 @@ Deno.serve(async (req) => {
         });
         if (!put.ok) throw new Error(`청구확정 메타 저장 실패: ${put.status} ${(await put.text()).slice(0, 200)}`);
       }
-      return json({ ok: true, mode: 'billingMeta', dryRun: billingMeta.dryRun === true, changed, addedReplaced: addedIds,
+      return json({ ok: true, mode: 'billingMeta', dryRun: billingMeta.dryRun === true, changed, addedReplaced: addedIds, removedReplaced: removedIds,
         before: { confirmedThrough: meta.confirmedThrough, replaced: meta.replaced.length, updatedAt: meta.updatedAt },
-        after:  { confirmedThrough: next.confirmedThrough, replaced: next.replaced.length, updatedAt: next.updatedAt } });
+        after:  { confirmedThrough: next.confirmedThrough, replaced: next.replaced.length, updatedAt: next.updatedAt },
+        ...(billingMeta.list === true ? { replacedIds: next.replaced } : {}) });
     }
 
     // 1) 기존 데이터 읽기
@@ -395,8 +411,6 @@ Deno.serve(async (req) => {
     /* approval_id → 기존 행. Set 이 아니라 Map 인 이유는 아래 '금액 갱신' 때문이다. */
     const byApproval = new Map<string, any>();
     for (const r of cur) { const a = str(r.approval_id); if (a) byApproval.set(a, r); }
-    // 수기 업로드분(approval_id 없음)만 복합키 대상 — 위 주석의 오탈락 방지
-    const seenComposite = new Set(cur.filter((r) => !str(r.approval_id)).map(compositeKey));
 
     /* ── 취소건 제거 ──────────────────────────────────────────────
        클로브가 '취소(순액 0)' 라고 알려준 승인건이 우리 쪽에 남아 있으면 지운다.
@@ -405,14 +419,15 @@ Deno.serve(async (req) => {
        ⚠ 읽기가 비었으면 전체가 날아갈 수 있으니 손대지 않는다(patch 와 같은 이유). */
     let removed = 0;
     const removedRows: Array<Record<string, unknown>> = [];
-    if (cancels.length && cur.length) {
+    if ((cancels.length || removeIds.length) && cur.length) {
       const kill = new Set(cancels);
+      const killId = new Set(removeIds);
       const kept = cur.filter((r) => {
-        const a = str(r.approval_id);
-        if (a && kill.has(a)) {
+        const a = str(r.approval_id), rid = str(r._id);
+        if ((a && kill.has(a)) || (rid && killId.has(rid))) {
           removed++;
           if (removedRows.length < 50) removedRows.push({
-            approval_id: a, use_date: str(r.use_date), card_no: str(r.card_no),
+            approval_id: a, _id: rid, use_date: str(r.use_date), card_no: str(r.card_no),
             merchant: str(r.merchant), billing_amount: num(r.billing_amount),
           });
           return false;
@@ -422,11 +437,18 @@ Deno.serve(async (req) => {
       cur = kept;
     }
 
+    /* 수기 업로드분(approval_id 없음)만 복합키 대상 — 위 주석의 오탈락 방지.
+       ⚠ 삭제(cancels/removeIds) **뒤에** 만든다. 앞에서 만들면 지금 지운 수기 행이 같은
+       사용일|카드|가맹점|금액 의 청구 행을 중복으로 막는다(2026-12-08 3~6월 교체 dryRun 에서 1,076건 skip). */
+    const seenComposite = new Set(cur.filter((r) => !str(r.approval_id)).map(compositeKey));
+
     let added = 0, skipped = 0, amended = 0, blocked = 0;
     const amendments: Array<Record<string, unknown>> = [];
     const blockedRows: Array<Record<string, unknown>> = [];
     const replacedSet = new Set(meta.replaced);
     const dryRun = body?.dryRun === true;
+    const bypass = body?.bypassConfirmed === true;
+    let bypassed = 0;
     const now = Date.now();
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
@@ -444,7 +466,9 @@ Deno.serve(async (req) => {
       /* 청구 확정 구간의 클로브 행은 거부 — 머리말 '청구 확정 구간 차단' 참고.
          금액 갱신(amend) 경로보다 앞이라 확정 구간의 클로브 금액 변경도 막힌다. */
       const isReplaced = !!rec.approval_id && replacedSet.has(rec.approval_id);
-      if (!isBilling && (isReplaced || (meta.confirmedThrough && rec.use_date && rec.use_date <= meta.confirmedThrough))) {
+      const inConfirmed = !isBilling && (isReplaced || (meta.confirmedThrough && rec.use_date && rec.use_date <= meta.confirmedThrough));
+      if (inConfirmed && bypass) bypassed++;
+      else if (inConfirmed) {
         blocked++;
         if (blockedRows.length < 50) blockedRows.push({
           approval_id: rec.approval_id, use_date: rec.use_date, merchant: rec.merchant,
@@ -486,7 +510,7 @@ Deno.serve(async (req) => {
 
     const confirmed = { confirmedThrough: meta.confirmedThrough, replaced: meta.replaced.length };
     const result = { added, skipped, amended, amendments: amendments.slice(0, 50), removed, removedRows,
-      blocked, blockedRows, confirmed, total: cur.length };
+      blocked, blockedRows, bypassed, confirmed, total: cur.length };
     if (dryRun) return json({ ok: true, dryRun: true, ...result });
 
     const put = await fetch(`${SUPABASE_URL}/rest/v1/cat_data?on_conflict=key`, {
