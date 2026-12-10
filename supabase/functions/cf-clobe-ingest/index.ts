@@ -26,6 +26,7 @@
  *   • 분할 { secret, split:[{ clobe_id | _id, spawn:{ amount, big_cat, mid_cat, desc? } }], dry?, midToBig? }
  *   • 반복거래 { secret, setRecur:{ mode:"replace"|"append", items:[{day,desc,in,out,mid_cat,memo?,biz?}] }, dry? }
  *   • 예정삭제 { secret, dropPlanned:{ recur_id, from? }, dry? }   — 반복거래가 만든 '예정' 행만 지운다
+ *   • 예정삭제 { secret, dropByKey:{ clobeIds:[...], prefix? }, dry? } — clobe_id 로 찍어 '예정' 행만 지운다
  *     tx_at 은 비어 있을 때만 채운다(거래 시각 백필용 · 멱등).
  *   • 기준값 { secret, setMeta:{ "settings.init_cash": 숫자, "fx_adjust_base.pre_krw": 숫자 }, dry? }
  *     기초잔액·환산조정 기준값만 고치는 좁은 경로다. **화이트리스트에 있는 경로만** 쓴다 —
@@ -256,6 +257,8 @@ Deno.serve(async (req) => {
     ? body.setRecur as Record<string, unknown> : null;
   const dropPlanned = (body?.dropPlanned && typeof body.dropPlanned === "object" && !Array.isArray(body.dropPlanned))
     ? body.dropPlanned as Record<string, unknown> : null;
+  const dropByKey = (body?.dropByKey && typeof body.dropByKey === "object" && !Array.isArray(body.dropByKey))
+    ? body.dropByKey as Record<string, unknown> : null;
   const midToBig = (body?.midToBig && typeof body.midToBig === "object" && !Array.isArray(body.midToBig))
     ? body.midToBig as Record<string, string> : null;
   const setMeta = (body?.setMeta && typeof body.setMeta === "object" && !Array.isArray(body.setMeta))
@@ -456,6 +459,71 @@ Deno.serve(async (req) => {
 
       return json({ ok: true, mode: "inspect", matched: hit.length, rows: hit.slice(0, 500), total: cur.length,
         ...(meta ? { meta } : {}), ...(arRows ? { ar: arRows, arTotal: arRows.length } : {}) });
+    } catch (e) {
+      return json({ ok: false, error: (e as Error).message }, 500);
+    }
+  }
+
+  /* ── 예정 행 삭제(키 지정) ── clobe_id 로 찍어서 '예정' 행만 지운다.
+   *   { secret, dropByKey:{ clobeIds:[...], prefix? }, dry? }
+   *
+   * 왜 dropPlanned 로 안 되나: 그건 recur_id(반복거래) 전용이다. 아마란스 전자결재에서
+   *   만든 예정 행은 recur_id 가 없고 clobe_id 에 문서번호가 박혀 있다(A10:주식회사 로가-…).
+   *   결재 건이 실제로 집행되면 클로브가 '실제 지출' 행을 따로 만들기 때문에, 예정 행을
+   *   지우지 않으면 그대로 이중계상된다 — 그래서 소멸 경로가 필요하다(2026-12-09).
+   *
+   * ⚠ 안전장치 — 아래를 **모두** 만족하는 행만 지운다. 하나라도 어긋나면 안 지운다.
+   *     ① status 가 '지출 예정' 또는 '입금 예정'   (실거래는 구조적으로 못 지운다)
+   *     ② clobe_id 가 clobeIds 중 하나와 정확히 일치 (수기 입력 행은 clobe_id 가 없어 안 걸린다)
+   *     ③ prefix 를 주면 clobe_id 가 그걸로 시작해야 한다 (호출자 실수로 클로브 거래를
+   *        지목하는 걸 막는 2차 방어 — 자동화는 prefix:"A10:" 를 반드시 같이 보낼 것)
+   *   ⚠ dry 로 먼저 확인할 것. 삭제는 되돌릴 수 없다. */
+  if (dropByKey) {
+    try {
+      const dry = body?.dry === true;
+      const ids = new Set(
+        (Array.isArray(dropByKey.clobeIds) ? dropByKey.clobeIds : []).map((v) => str(v)).filter(Boolean),
+      );
+      if (!ids.size) return json({ ok: false, error: "clobeIds 가 필요합니다" }, 400);
+      if (ids.size > 500) return json({ ok: false, error: "clobeIds 는 한 번에 500개까지" }, 400);
+      const prefix = str(dropByKey.prefix);
+
+      const hit = (r: any) => {
+        const st = str(r.status);
+        if (st !== "지출 예정" && st !== "입금 예정") return false;
+        const cid = str(r.clobe_id);
+        if (!cid || !ids.has(cid)) return false;
+        if (prefix && !cid.startsWith(prefix)) return false;
+        return true;
+      };
+      const brief = (r: any) => ({ _id: str(r._id), clobe_id: str(r.clobe_id), date: str(r.date),
+        desc: str(r.desc), in: Number(r.in || 0), out: Number(r.out || 0), status: str(r.status) });
+
+      if (dry) {
+        const getRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/cf_data?select=data&limit=1`,
+          { headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}` } },
+        );
+        if (!getRes.ok) throw new Error(`cf_data 읽기 실패: ${getRes.status}`);
+        const arr = await getRes.json();
+        const cur: any[] = Array.isArray(arr?.[0]?.data) ? arr[0].data
+          : (typeof arr?.[0]?.data === "string" ? JSON.parse(arr[0].data) : []);
+        const will = cur.filter(hit).map(brief);
+        return json({ ok: true, mode: "dropByKey(dry)", prefix, asked: ids.size,
+                      willDelete: will.length, rows: will, total: cur.length });
+      }
+
+      const out = await mutateCfData((cur) => {
+        const gone: any[] = [];
+        for (let i = cur.length - 1; i >= 0; i--) {
+          if (!hit(cur[i])) continue;
+          gone.push(brief(cur[i]));
+          cur.splice(i, 1);
+        }
+        return gone;
+      });
+      return json({ ok: true, mode: "dropByKey", prefix, asked: ids.size,
+                    deleted: out.result.length, rows: out.result, total: out.total });
     } catch (e) {
       return json({ ok: false, error: (e as Error).message }, 500);
     }
@@ -799,7 +867,7 @@ Deno.serve(async (req) => {
   }
 
   if (body?.action !== "push") {
-    return json({ ok: false, error: "unknown action (push / ingest / inspect / patch / split / setMeta / setRecur / dropPlanned)" }, 400);
+    return json({ ok: false, error: "unknown action (push / ingest / inspect / patch / split / setMeta / setRecur / dropPlanned / dropByKey)" }, 400);
   }
   const rows = Array.isArray(body.rows) ? body.rows : [];
 
