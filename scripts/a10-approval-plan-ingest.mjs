@@ -52,6 +52,7 @@ const KEY = 'sb_publishable_tHnMnc-2W0dTu3ACNUSlGw_7jxxK-75';
 const LOG_DIR = 'C:/Users/RAWGA/AppData/Local/rawga';
 
 const GO = process.argv.includes('--go');
+const CHECK = process.argv.includes('--check');   // 비밀값·연결만 확인하고 끝낸다
 const DAYS = Number((process.argv.find(a => a.startsWith('--days=')) || '').slice(7)) || 150;
 
 /* 대상 양식. 22(지출결의서)는 법인카드 이중계상 때문에 의도적으로 뺀다. */
@@ -93,8 +94,10 @@ function addDays(iso, n) {
  *     ① 사용자 환경변수 RAWGA_EDGE_SECRET
  *     ② C:\Users\RAWGA\AppData\Local\rawga\bank-sync.secret 파일
  *   값은 Supabase 의 해당 Edge 함수 비밀값과 같아야 한다. */
+let secretFrom = '환경변수 RAWGA_EDGE_SECRET';
 const secret = (process.env.RAWGA_EDGE_SECRET || '').trim() || (() => {
-  try { return fs.readFileSync(SECRET_FILE, 'utf8').trim(); } catch { return ''; }
+  secretFrom = '파일 ' + SECRET_FILE;
+  try { return fs.readFileSync(SECRET_FILE, 'utf8').trim(); } catch { secretFrom = '(없음)'; return ''; }
 })();
 if (!secret) {
   console.error('Edge 비밀값을 찾을 수 없습니다.');
@@ -111,6 +114,51 @@ async function edge(body) {
   const j = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
   if (!j.ok) throw new Error(j.error || JSON.stringify(j));
   return j;
+}
+
+/* ── 사전 점검 (--check) ──────────────────────────────────────────────────
+ * 전체 실행은 결재를 건별로 조회하느라 몇 분 걸린다. 비밀값이 맞는지만 보려고
+ * 그걸 기다릴 수는 없어서 빠른 확인 경로를 둔다. 아무것도 바꾸지 않는다.
+ * ⚠ 비밀값 자체는 절대 찍지 않는다. 길이와 출처만 보여준다. */
+if (CHECK) {
+  let bad = 0;
+  const line = (ok, label, detail) => {
+    console.log(`  ${ok ? 'OK  ' : '실패'} ${label}${detail ? '  — ' + detail : ''}`);
+    if (!ok) bad++;
+  };
+  console.log('사전 점검 (아무것도 바꾸지 않습니다)\n');
+  line(true, '아마란스 클라이언트', '로드됨');
+  line(!!secret, 'Edge 비밀값', secret ? `${secretFrom} · ${secret.length}자` : '어디에도 없음');
+
+  if (secret) {
+    try {
+      const r = await edge({ inspect: { from: todayKST(), to: todayKST() } });
+      line(true, 'Edge 인증·응답', `cf_data ${r.total}행 읽힘`);
+    } catch (e) {
+      const m = String(e.message || '');
+      line(false, 'Edge 인증·응답',
+        /secret|비밀|unauthor|401|403/i.test(m) ? `비밀값이 서버와 다릅니다 (${m.slice(0, 80)})` : m.slice(0, 120));
+    }
+  }
+
+  try {
+    const gw0 = new Groupware();
+    const d = await gw0.call((s2, fetch) => request(s2, '/eap/eap105A04', {
+      fDocSts: [], page: '1', pageSize: '1', eaBoxId: '1000900', nMenuID: '1001200',
+      sfrDt: todayKST().replace(/-/g, ''), stoDt: todayKST().replace(/-/g, ''), sFormId: ['0'],
+      periodPicker: 'ARRIVED_DT', sortField: 'ARRIVED_DT', sortType: 'DESC',
+      docContentsData: {}, item: {}, useElasticSearch: true, useElasticSearch_new: true,
+      pageCode: 'UBA2040', upperMenuNo: '1000900', menuNo: '1001200',
+    }, { fetch }));
+    line(!!d, '아마란스 로그인', '응답 받음');
+  } catch (e) {
+    line(false, '아마란스 로그인', String(e.message || '').slice(0, 120));
+  }
+
+  console.log(bad === 0
+    ? '\n전부 통과 — 예약 실행이 정상 동작합니다.'
+    : `\n${bad}건 실패 — 위 항목을 고쳐야 예약 실행이 돕니다.`);
+  process.exit(bad === 0 ? 0 : 1);
 }
 
 /* ── 1. 아마란스에서 문서 목록 ───────────────────────────────────────────── */
