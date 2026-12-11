@@ -12683,24 +12683,31 @@ const CARD_FIELDS = [
 ];
 
 /* 최초 1회 시드 — 2026-08-17 사용자가 준 목록 + 적재 데이터 대조 결과.
- * 이미 저장된 card_data 가 있으면 절대 덮지 않는다(아래 loadCardData 참고). */
+ * 이미 저장된 card_data 가 있으면 절대 덮지 않는다(아래 loadCardData 참고).
+ *
+ * ⚠⚠ 카드번호·유효기간·결제계좌를 여기에 평문으로 적지 말 것 (2026-12-11).
+ *   이 파일은 GitHub Pages 로 **로그인 전에 그대로 전송된다.** 로그인 게이트도 RLS 도
+ *   소스 자체는 못 가린다. 2026-08-17 부터 약 4개월간 법인카드 전체번호 14건과
+ *   유효기간 11건이 공개돼 있었다.
+ *   매칭은 cardTail4() 가 **뒤 4자리만** 쓰므로(아래) 마스킹으로 충분하다.
+ *   실제 원장은 Supabase cat_data.card_data 에 있고, 이 시드는 그게 비었을 때만 쓰인다. */
 const DEFAULT_CARD_DATA = [
-  { issuer:'비씨', alias:'SO',    owner:'김현민', cardNo:'4140-0318-5053-4957', prevCardNo:'', expiry:'04/29', payDay:23, payAccount:'기업은행 487-060219-01-015', status:'활성', memo:'명의는 김현민, 비용은 SO 귀속(2026-08-07 지정)' },
-  { issuer:'롯데', alias:'김현민', owner:'김현민', cardNo:'3792-204000-47921', prevCardNo:'', expiry:'07/29', payDay:14, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'롯데', alias:'SO',    owner:'SO',    cardNo:'5566-0800-2188-3555', prevCardNo:'', expiry:'07/30', payDay:14, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'국민', alias:'김현민', owner:'김현민', cardNo:'4265-8697-2583-0814', prevCardNo:'************7823', expiry:'10/32', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'번호 교체 — 클로브는 아직 옛 번호(7823)로 보냄' },
-  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'4902-9841-1341-4557', prevCardNo:'', expiry:'02/29', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'박우현', owner:'박우현', cardNo:'4902-9841-1675-1187', prevCardNo:'', expiry:'03/30', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'9410-8101-3570-7511', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'2본부', owner:'2본부', cardNo:'4902-9841-1075-4674', prevCardNo:'', expiry:'04/30', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'적재 별칭은 BX' },
-  { issuer:'신한', alias:'문성삼', owner:'문성삼', cardNo:'4902-9841-1936-5696', prevCardNo:'', expiry:'07/30', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'하경수', owner:'하경수', cardNo:'4902-9841-1441-6940', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'1본부', owner:'1본부', cardNo:'4902-9841-1651-7083', prevCardNo:'', expiry:'11/30', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'적재 별칭은 M01' },
-  { issuer:'신한', alias:'IL',    owner:'IL',    cardNo:'4902-9841-1407-6157', prevCardNo:'', expiry:'03/31', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'5525-7642-1556-3210', prevCardNo:'', expiry:'05/31', payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'' },
-  { issuer:'신한', alias:'세종',  owner:'세종',  cardNo:'4902-9841-1330-9450', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 140-013-243160', status:'활성', memo:'2026-08-17 SO→세종 귀속 변경(과거 27건 소급)' },
-  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'490298******7181', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 140-013-243160', status:'해지', memo:'2026-01 초까지만 사용' },
-  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'490298******4799', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 140-013-243160', status:'해지', memo:'2026-01~03 사용' },
+  { issuer:'비씨', alias:'SO',    owner:'김현민', cardNo:'************4957', prevCardNo:'', expiry:'', payDay:23, payAccount:'기업은행 ***-015', status:'활성', memo:'명의는 김현민, 비용은 SO 귀속(2026-08-07 지정)' },
+  { issuer:'롯데', alias:'김현민', owner:'김현민', cardNo:'***********7921', prevCardNo:'', expiry:'', payDay:14, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'롯데', alias:'SO',    owner:'SO',    cardNo:'************3555', prevCardNo:'', expiry:'', payDay:14, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'국민', alias:'김현민', owner:'김현민', cardNo:'************0814', prevCardNo:'7823', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'번호 교체 — 클로브는 아직 옛 번호(7823)로 보냄' },
+  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'************4557', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'박우현', owner:'박우현', cardNo:'************1187', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'************7511', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'2본부', owner:'2본부', cardNo:'************4674', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'적재 별칭은 BX' },
+  { issuer:'신한', alias:'문성삼', owner:'문성삼', cardNo:'************5696', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'하경수', owner:'하경수', cardNo:'************6940', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'1본부', owner:'1본부', cardNo:'************7083', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'적재 별칭은 M01' },
+  { issuer:'신한', alias:'IL',    owner:'IL',    cardNo:'************6157', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'************3210', prevCardNo:'', expiry:'', payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'' },
+  { issuer:'신한', alias:'세종',  owner:'세종',  cardNo:'************9450', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 ***-160', status:'활성', memo:'2026-08-17 SO→세종 귀속 변경(과거 27건 소급)' },
+  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'******7181', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 ***-160', status:'해지', memo:'2026-01 초까지만 사용' },
+  { issuer:'신한', alias:'SO',    owner:'SO',    cardNo:'******4799', prevCardNo:'', expiry:'',      payDay:15, payAccount:'신한은행 ***-160', status:'해지', memo:'2026-01~03 사용' },
 ];
 
 let cardData = [];
