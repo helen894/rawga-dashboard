@@ -45,7 +45,14 @@ if (!Groupware) {
 }
 
 const EDGE = 'https://invcrngnxzvmkgzxixvh.supabase.co/functions/v1/cf-clobe-ingest';
-const SECRET_FILE = 'C:/Users/RAWGA/AppData/Local/rawga/bank-sync.secret';
+/* 비밀값 파일 후보 - 앞에서부터 찾는다.
+ * 첫 번째가 본선이다. %LOCALAPPDATA% 는 클로드 환경에만 있고 이 PC 의 실제 디스크에는
+ * 없다(2026-12-11 Test-Path 로 확인: .config 는 True, AppData/Local/rawga 는 False).
+ * 두 번째는 저장소의 다른 스크립트 20여 개가 쓰는 옛 경로다 - 클로드 환경에서만 맞는다. */
+const SECRET_FILES = [
+  'C:/Users/RAWGA/.config/rawga/edge.secret',
+  'C:/Users/RAWGA/AppData/Local/rawga/bank-sync.secret',
+];
 /* Edge 게이트웨이가 verify_jwt=true 라 Authorization 헤더 필요(없으면 401).
    index.html 에 박혀 배포되는 공개 publishable 키라 비밀이 아니다. */
 const KEY = 'sb_publishable_tHnMnc-2W0dTu3ACNUSlGw_7jxxK-75';
@@ -87,22 +94,25 @@ function addDays(iso, n) {
   return `${x.getUTCFullYear()}-${String(x.getUTCMonth() + 1).padStart(2, '0')}-${String(x.getUTCDate()).padStart(2, '0')}`;
 }
 
-/* Edge 비밀값 — 환경변수를 먼저 본다.
- * ⚠ 왜 환경변수가 필요한가 (2026-12-09): SECRET_FILE 은 클로드 환경에만 있고 **이 PC 의 실제
- *   디스크에는 없다**. 작업 스케줄러에서 돌리면 ENOENT 로 죽는다(작업으로 직접 확인함).
- *   예약 실행을 쓰려면 사용자가 아래 둘 중 하나를 이 PC 에 한 번 만들어 둬야 한다:
- *     ① 사용자 환경변수 RAWGA_EDGE_SECRET
- *     ② C:\Users\RAWGA\AppData\Local\rawga\bank-sync.secret 파일
+/* Edge 비밀값 - 환경변수가 먼저, 없으면 파일 후보를 순서대로 본다.
+ * ⚠ 환경변수가 있으면 '내용이 뭐든' 그게 이긴다. 자리표시자를 그대로 넣어 둔 적이 있어
+ *   (2026-12-11, 5자짜리) 멀쩡한 파일을 두고도 401 이 났다. --check 가 출처와 길이를
+ *   같이 찍는 건 그 구분을 눈으로 하라는 것이다.
  *   값은 Supabase 의 해당 Edge 함수 비밀값과 같아야 한다. */
-let secretFrom = '환경변수 RAWGA_EDGE_SECRET';
-const secret = (process.env.RAWGA_EDGE_SECRET || '').trim() || (() => {
-  secretFrom = '파일 ' + SECRET_FILE;
-  try { return fs.readFileSync(SECRET_FILE, 'utf8').trim(); } catch { secretFrom = '(없음)'; return ''; }
+let secretFrom = '(없음)';
+const secret = (() => {
+  const env = (process.env.RAWGA_EDGE_SECRET || '').trim();
+  if (env) { secretFrom = '환경변수 RAWGA_EDGE_SECRET'; return env; }
+  for (const f of SECRET_FILES) {
+    try { const v = fs.readFileSync(f, 'utf8').trim(); if (v) { secretFrom = '파일 ' + f; return v; } }
+    catch { /* 다음 후보 */ }
+  }
+  return '';
 })();
 if (!secret) {
-  console.error('Edge 비밀값을 찾을 수 없습니다.');
-  console.error('  환경변수 RAWGA_EDGE_SECRET 를 설정하거나, 아래 파일을 만들어 주세요:');
-  console.error('  ' + SECRET_FILE);
+  console.error('Edge 비밀값을 찾을 수 없습니다. 아래 중 하나를 만들어 주세요:');
+  console.error('  · 사용자 환경변수 RAWGA_EDGE_SECRET');
+  for (const f of SECRET_FILES) console.error('  · 파일 ' + f);
   process.exit(2);
 }
 async function edge(body) {
