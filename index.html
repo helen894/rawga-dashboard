@@ -1629,9 +1629,10 @@
     #panel-loan .loan-warn{display:flex;align-items:center;gap:9px;background:var(--red2);color:var(--red);border-radius:9px;padding:9px 13px;font-size:13px;font-weight:600;margin-bottom:14px;}
     #panel-loan .loan-warn .d{margin-left:auto;font-weight:700;}
     #panel-loan .loan-sum-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;}
+    #panel-loan .loan-sum-grid.cols6{grid-template-columns:repeat(6,1fr);}
     /* 원 단위 전액 표기라 카드가 좁아지면 숫자가 넘친다 — 중간 구간에서 3열로 먼저 접는다 */
-    @media(max-width:1080px){#panel-loan .loan-sum-grid{grid-template-columns:repeat(3,1fr);}}
-    @media(max-width:720px){#panel-loan .loan-sum-grid{grid-template-columns:repeat(2,1fr);}}
+    @media(max-width:1080px){#panel-loan .loan-sum-grid,#panel-loan .loan-sum-grid.cols6{grid-template-columns:repeat(3,1fr);}}
+    @media(max-width:720px){#panel-loan .loan-sum-grid,#panel-loan .loan-sum-grid.cols6{grid-template-columns:repeat(2,1fr);}}
     #panel-loan .loan-sc{background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:13px 10px;text-align:center;}
     #panel-loan .loan-sc .l{font-size:11.5px;color:var(--text2);font-weight:600;}
     #panel-loan .loan-sc .v{font-size:20px;font-weight:800;margin-top:5px;letter-spacing:-.02em;line-height:1.1;color:var(--text);}
@@ -12849,6 +12850,10 @@ const LOAN_FIELDS = [
   { k:'startDate',  label:'대출실행일',   type:'date',   xls:['대출실행일'] },
   { k:'dueDate',    label:'만기일',       type:'date',   star:true, xls:['만기일'] },
   { k:'principal',  label:'대출원금(원)', type:'num',    xls:['대출원금(원)','대출원금'] },
+  /* ⚠ 한도와 원금은 다른 개념이다. 기성(분할인출) 대출은 약정 한도 안에서 공사비가 생길 때마다
+     나눠 인출하므로, 한도(약정액) > 인출 누계(=잔액) 가 된다. 한 칸에 섞으면 미인출액을 못 뽑는다.
+     클로브 get_loan_accounts.principal 과 KB 화면의 '대출금액' 이 여기에 해당한다. */
+  { k:'limit',      label:'약정한도(원)', type:'num',    xls:['약정한도(원)','약정한도','대출금액','한도'] },
   { k:'balance',    label:'현재잔액(원)', type:'num',    star:true, xls:['현재잔액(원)','현재잔액'] },
   { k:'rate',       label:'금리(연,%)',   type:'num',    star:true, xls:['금리(연,%)','금리'] },
   { k:'rateType',   label:'금리유형',     type:'select', opts:['','고정','변동'], xls:['금리유형'] },
@@ -13181,7 +13186,7 @@ function generateLoanPlanned(showToastMsg = true){
   const today = todayKST();
   const [ty, tm] = today.split('-').map(Number);
   const todayDay = Number(today.slice(8, 10));
-  let added = 0;
+  let added = 0, updated = 0;
 
   for (const l of loanData) {
     const acct = String(l.account || '').trim();
@@ -13209,14 +13214,32 @@ function generateLoanPlanned(showToastMsg = true){
       if (l.dueDate && date > String(l.dueDate)) continue;
       // 사람이 지운 달은 다시 만들지 않는다 (대출 탭 '건너뛴 달' 에서 되살릴 수 있다)
       if (isPlanSkipped('loan_' + acct, date)) continue;
-      // 중복 방지 — 같은 대출(loan_id) 의 같은 날짜 행이 이미 있으면 건너뛴다(상태 무관)
-      if (cfData.some(r => r.loan_id === acct && r.date === date)) continue;
-
       /* 그 달 잔액으로 그 달 일수만큼 — 원금분이 쌓인 만큼 잔액을 빼고 계산한다 */
       const balAt = Math.max(0, loanNum(l.balance) - princ * off);
       const itr   = balAt * loanNum(l.rate) / 100 * loanDaysInMonth(date.slice(0, 7)) / 365;
       const amt   = Math.round(itr + Math.min(princ, balAt));
       if (amt <= 0) continue;
+
+      /* 같은 대출(loan_id) 의 같은 날짜 행이 이미 있으면 새로 만들지 않는다.
+         ★ 다만 **금액이 어긋났으면 고친다** (2026-12-11).
+           종전에는 그냥 건너뛰어서, 잔액·금리를 갱신해도 예정 금액이 옛 값으로 굳었다.
+           2026-12-11 대출 탭 자동 갱신(잔액 +5.2억·금리 3건) 뒤 15건 889만원이 과소로 남았고,
+           그중 국민 8927 한 건이 568만원이었다 — 12월 현금 예측이 그만큼 낙관적이었다.
+           한 번 지우고 다시 만들면 오늘만 고쳐지고 다음 갱신 때 또 어긋난다. 여기서 고쳐야 한다.
+         ⚠ 이미 지급된 행(status 가 '지출 예정' 이 아님)과 사람이 추정 해제한 행(loan_est===false)은
+           건드리지 않는다. loan_id 는 기계가 만든 행에만 있으므로 사람 입력을 덮을 일은 없다. */
+      const exist = cfData.find(r => r.loan_id === acct && r.date === date);
+      if (exist) {
+        if (exist.status === '지출 예정' && exist.loan_est !== false
+            && Math.round(loanNum(exist.out)) !== amt) {
+          exist.out = amt;
+          exist.amount = -amt;
+          exist.loan_princ = Math.round(Math.min(princ, balAt)) || 0;
+          exist.desc = loanPlanDesc(l) + (princ > 0 ? ' 원리금' : '');
+          updated++;
+        }
+        continue;
+      }
 
       _cfIdCounter++;
       cfData.push(normalizeCFRow({
@@ -13236,9 +13259,12 @@ function generateLoanPlanned(showToastMsg = true){
     }
   }
 
-  if (added > 0) { cfData.sort((a,b) => a.date.localeCompare(b.date)); saveData(); }
+  if (added > 0 || updated > 0) { if (added > 0) cfData.sort((a,b) => a.date.localeCompare(b.date)); saveData(); }
   if (showToastMsg && added > 0)
     showToast(`🏦 대출 이자 예정 ${added}건이 생성됐습니다 (추정치 — 실제 출금 후 예정 행을 지워 주세요).`, 'green');
+  /* 갱신은 조용히 넘기지 않는다 — 예측 금액이 바뀐 것은 사람이 알아야 할 변화다 */
+  if (showToastMsg && updated > 0)
+    showToast(`🏦 대출 이자 예정 ${updated}건의 금액을 최신 잔액·금리로 갱신했습니다.`, 'green');
   return added;
 }
 
@@ -13679,13 +13705,23 @@ function loanBalanceCheck(L){
            impliedBal, date: a.date };
 }
 
+/* 미인출 한도 = 약정 한도 − 현재 잔액. 한도를 안 적었거나 전액 인출했으면 0.
+   ⚠ 이 돈은 '쓸 수 있는 현금'이 아니다 — 시설자금 기성 대출은 은행이 시공업체에
+     직접 지급하므로 회사 통장을 거치지 않는다. 조달 여력으로 세면 안 된다. */
+function loanUndrawn(L){
+  const lim=loanNum(L?.limit), bal=loanNum(L?.balance);
+  return (lim>0 && lim>bal) ? lim-bal : 0;
+}
 function loanSummary(){
   let bal=0, mi=0, miCalc=0, maxRate=0, maxRateBank='', minRate=null, immN=0, immSum=0, nextDue=null, nextDday=null;
   let fixedOut=0, amortN=0, amortMissing=0, balWarn=0;
+  let undrawn=0, undrawnN=0, limitSum=0;
   for(const L of loanData){
     try { const bc = loanBalanceCheck(L); if (bc && !bc.ok) balWarn++; } catch(e){}
     const b=loanNum(L.balance), r=loanNum(L.rate);
     bal+=b;
+    const un=loanUndrawn(L); if(un>0){ undrawn+=un; undrawnN++; }
+    limitSum += loanNum(L.limit)>0 ? loanNum(L.limit) : b;
     const mo=loanMonthlyOut(L);
     fixedOut += mo.amt;
     if(loanIsAmort(L)){ amortN++; if(mo.partial) amortMissing++; }
@@ -13703,7 +13739,7 @@ function loanSummary(){
   // ⚠ mi(실측 우선) 가 아니라 miCalc(금리 기준)로 계산한다 — 실측 이자에는 원금·수수료가 섞일 수 있어
   //   그걸로 나누면 '평균 금리'가 아니게 된다.
   const effRate = bal>0 ? (miCalc*12/bal*100) : 0;
-  return { count:loanData.length, bal, mi, maxRate, maxRateBank:maxRateBank.trim(), minRate, effRate, immN, immSum, nextDue, nextDday,
+  return { count:loanData.length, bal, mi, undrawn, undrawnN, limitSum, maxRate, maxRateBank:maxRateBank.trim(), minRate, effRate, immN, immSum, nextDue, nextDday,
            fixedOut, amortN, amortMissing };
 }
 
@@ -13722,12 +13758,15 @@ function renderLoanTab(){
   // 요약 미니카드
   const sumEl=document.getElementById('loan-summary');
   if(sumEl){
-    sumEl.innerHTML = html`<div class="loan-sum-grid">
+    sumEl.innerHTML = html`<div class="loan-sum-grid${s.undrawn>0?' cols6':''}">
       <div class="loan-sc"><div class="l">총 대출잔액</div><div class="v won">${loanWon(s.bal)}</div><div class="s">${s.count}건</div></div>
       <div class="loan-sc"><div class="l">월 이자</div><div class="v won">${loanWon(s.mi)}</div><div class="s">연 ${loanWon(s.mi*12)}</div></div>
       <div class="loan-sc"><div class="l">평균 금리</div><div class="v">${s.effRate?s.effRate.toFixed(2)+'%':'—'}</div><div class="s">${(s.minRate!=null&&s.maxRate)?s.minRate.toFixed(2)+'~'+s.maxRate.toFixed(2)+'%':''}</div></div>
       <div class="loan-sc ${s.immN>0?'hot':''}"><div class="l">임박 만기</div><div class="v">${s.immN>0?loanEok(s.immSum)+'억':'없음'}</div><div class="s">3개월내 ${s.immN}건</div></div>
       <div class="loan-sc ${s.nextDday!=null&&s.nextDday<=180?'warn':''}"><div class="l">다음 만기</div><div class="v">${s.nextDday!=null?'D-'+s.nextDday:'—'}</div><div class="s">${s.nextDue?s.nextDue.slice(5):'—'}</div></div>
+      ${/* 미인출 한도 — 약정했지만 아직 안 빌린 돈. 한도를 적은 건이 있을 때만 보인다.
+           ⚠ '쓸 수 있는 돈'으로 읽히면 안 되므로 설명을 달아 둔다. */''}
+      ${s.undrawn>0?html`<div class="loan-sc"><div class="l">미인출 한도</div><div class="v won" title="약정 한도 중 아직 인출하지 않은 금액입니다. 시설자금 기성 대출은 공사비가 발생할 때 은행이 시공업체에 직접 지급하므로 이 돈은 회사 통장을 거치지 않습니다 — 운전자금으로 쓸 수 있는 여유 자금이 아닙니다. 인출할수록 이자와 상환액만 늘어납니다.">${loanWon(s.undrawn)}</div><div class="s">${s.undrawnN}건 · 약정 ${loanEok(s.limitSum)}억</div></div>`:''}
       </div>`;
   }
 
@@ -13741,7 +13780,7 @@ function renderLoanTab(){
   if(thead) thead.innerHTML = `<tr><th>금융기관</th><th>대출계좌</th><th>상품명</th><th>구분</th><th>만기일</th><th style="text-align:right">현재잔액</th><th style="text-align:right">금리</th><th style="text-align:right">월이자</th><th style="text-align:right">월상환액</th><th>이자 출금일</th><th>이자 출금계좌</th><th>상환방식</th><th>차환 계획</th><th></th></tr>`;
   if(tbody){
     if(!loanData.length){
-      tbody.innerHTML = `<tr><td colspan="13" class="empty">등록된 대출이 없습니다. <b>+ 대출 추가</b> 또는 <b>엑셀 업로드</b>로 시작하세요.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="14" class="empty">등록된 대출이 없습니다. <b>+ 대출 추가</b> 또는 <b>엑셀 업로드</b>로 시작하세요.</td></tr>`;
     } else {
       const idx = loanData.map((L,i)=>i).sort((a,b)=>{
         const da=loanData[a].dueDate||'9999', db=loanData[b].dueDate||'9999'; return da<db?-1:da>db?1:0;
@@ -13751,13 +13790,14 @@ function renderLoanTab(){
         const L=loanData[i];
         const mi=loanMonthlyInterest(L);
         const bc=(()=>{ try { return loanBalanceCheck(L); } catch(e){ return null; } })();
+        const un=loanUndrawn(L);
         return html`<tr>
           <td>${L.bank||'—'}</td>
           <td style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11.5px">${L.account||미입력('color:var(--text3);font-family:inherit')}</td>
           <td>${L.product||'—'}</td>
           <td>${L.type||'—'}</td>
           <td>${L.dueDate||'—'}${loanDdayBadge(L.dueDate)}</td>
-          <td class="num">${loanNum(L.balance)?loanWon(L.balance):'—'}</td>
+          <td class="num">${loanNum(L.balance)?loanWon(L.balance):'—'}${un>0?html`<div style="font-weight:400;color:var(--text3);font-size:10.5px;margin-top:1px" title="${`약정 한도 ${loanWon(L.limit)} 중 ${loanWon(un)} 이 아직 인출되지 않았습니다. 기성 대출이면 공사비 발생 시 은행이 업체에 직접 지급하므로 통장에는 안 찍히고 잔액과 이자만 늘어납니다.`}">미인출 ${loanWon(un)}</div>`:''}</td>
           <td class="num">${loanNum(L.rate)?loanNum(L.rate).toFixed(3)+'%':'—'}</td>
           ${/* 월이자 — 잔액×금리×그 달 일수÷365. 실제 출금과 크게 벌어지면 배지로 알린다.
                ⚠ 배지가 늘 떠 있으면 아무도 안 본다. 그래서 '계산값' 이라는 표시는 조용히 두고,
@@ -13846,7 +13886,9 @@ function closeLoanModal(){ document.getElementById('loan-modal').classList.add('
 async function saveLoanModal(){
   if(blockIfOffline('대출 저장')) return;
   const form=document.getElementById('loan-form');
-  const obj={};
+  /* ⚠ 빈 객체로 시작하면 LOAN_FIELDS 에 없는 칸(clobeId 등 자동 갱신이 심은 값)이
+     사람이 한 번 편집할 때마다 조용히 사라진다. 기존 행에서 출발해 폼 값만 덮는다. */
+  const obj = _loanEditIdx!=null ? { ...(loanData[_loanEditIdx]||{}) } : {};
   form.querySelectorAll('[data-k]').forEach(el=>{
     const k=el.dataset.k, f=LOAN_FIELDS.find(x=>x.k===k);
     let val=el.value;
