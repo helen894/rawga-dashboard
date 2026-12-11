@@ -96,15 +96,25 @@ console.log('\n[2] 건드리면 안 되는 행');
   mk([L7409], cf1).run();
   t('이미 지급된 행은 그대로', cf1[0].out, 8337534);
 
-  /* 사람이 추정을 해제했으면 기계가 되돌리지 않는다 */
-  const cf2 = [planRow({ loan_est: false })];
-  mk([L7409], cf2).run();
-  t('loan_est=false 행은 그대로', cf2[0].out, 8337534);
 
   /* 다른 대출의 같은 날짜 행은 남의 행이다 */
   const cf3 = [planRow({ loan_id: '810116-04-598927' })];
   mk([L7409], cf3).run();
   t('다른 loan_id 행은 그대로', cf3[0].out, 8337534);
+}
+
+console.log('\n[2-b] loan_est 는 잠금이 아니다');
+{
+  /* loan_est=false 는 '사람이 잠갔다' 가 아니라 '옛 intAmount 에서 온 금액' 이라는 뜻이다.
+     최초 주석도 'false 라도 확정액은 아니다' 라고 적고 있다. 잠금으로 읽으면 가장 낡은 행이
+     통째로 갱신에서 빠진다 — 2026-12-11 운영에서 28행 중 4행만 갱신된 원인이었다. */
+  const cf = [planRow({ loan_est: false })];
+  mk([L7409], cf).run();
+  t('loan_est=false 여도 갱신된다', cf[0].out, 8941589);
+
+  const cf2 = [planRow({ loan_est: true })];
+  mk([L7409], cf2).run();
+  t('loan_est=true 도 갱신된다', cf2[0].out, 8941589);
 }
 
 console.log('\n[3] 멱등성 — 같은 값이면 아무 일도 없다');
